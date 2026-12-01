@@ -35,8 +35,15 @@ This places reads, application services, and domain services in the design witho
 ### Author a domain in ordinary TypeScript
 
 ~~~ts
-// gift-cards/domain.ts
-export const { Model, Command, Event, CommandHandler, Aggregate, Invariant } =
+// gift-cards/fields.ts
+import { z } from 'zod'
+
+export const Identifier = z.string().min(1)
+export const MinorUnits = z.int()
+export const PositiveAmount = MinorUnits.positive()
+
+// gift-cards/domain.ts — safe to import from the public contracts module
+export const { Model, Command, Event, CommandHandler, Aggregate, Invariant, Specification, Query, QueryHandler } =
   defineDomain('GiftCards')
 
 // gift-cards/model.ts — imports Model from ./domain
@@ -59,13 +66,14 @@ export class GiftCardModel extends Model {
 
 // gift-cards/redeem-card.ts
 export class RedeemCard extends Command {
-  @Field(Identifier) cardId!: string
+  @Target(Identifier) cardId!: string
   @Field(Identifier) redemptionId!: string
   @Field(PositiveAmount) amountMinor!: number
 }
 
+// Public fact, exported from @example/gift-card-contracts
 export class CardRedeemed extends Event {
-  @Field(Identifier) cardId!: string
+  @Source(Identifier) cardId!: string
   @Field(Identifier) redemptionId!: string
   @Field(PositiveAmount) amountMinor!: number
 }
@@ -79,10 +87,6 @@ At a boundary Dominion awaits validation and uses the parsed output. Field metad
 
 ~~~ts
 export class RedeemCardHandler extends CommandHandler(RedeemCard, GiftCardModel) {
-  target(command: RedeemCard) {
-    return command.cardId
-  }
-
   handle(command: RedeemCard, card: GiftCardModel, events: EventRecorder) {
     card.balanceMinor -= command.amountMinor
     card.redemptions.push(new RedemptionModel(command.redemptionId, command.amountMinor))
@@ -102,6 +106,8 @@ export class GiftCard extends Aggregate(GiftCardModel, {
 }) {}
 ~~~
 
+`@Target(Identifier)` validates the command field and marks the root ID to load. The aggregate composition supplies the root type. The redemption ID identifies the child being created and stays an ordinary validated field. A command addressing an existing child declares a child selector in addition to its root target. On a fact, `@Source(Identifier)` marks the originating root ID. The recorder checks it against the executing root. Subscribers use the versioned event contract for routing and choose their own local target. Neither decorator requires importing the aggregate class.
+
 A new operation can live beside its tests and import the model without importing the aggregate. This is the useful part of trait-style composition. For behavior owned by a child, compose its handlers on the child and expose them through the root. A child command identifies both root and child. The executor loads one root, finds the child by its declared identity, and stages their changes together. A missing child yields a typed missing-target result. Every fact carries the root's identity.
 
 The recorder example deliberately accepts an event class and its typed payload. It snapshots the payload at the point the fact occurred. This avoids requiring an inherited constructor to assign data before subclass field initializers run. Event data stays explicit and domain-owned.
@@ -109,8 +115,8 @@ The recorder example deliberately accepts an event class and its typed payload. 
 ### Give each rule a name, a trigger, and a typed failure
 
 ~~~ts
-class CanCoverRedemption implements Specification<GiftCardModel> {
-  constructor(private readonly amountMinor: number) {}
+class CanCoverRedemption extends Specification(GiftCardModel) {
+  constructor(private readonly amountMinor: number) { super() }
 
   isSatisfiedBy(card: GiftCardModel) {
     return card.balanceMinor >= this.amountMinor
@@ -128,7 +134,7 @@ export class RedemptionMustBeCovered extends Invariant(GiftCardModel, {
 }
 ~~~
 
-A specification answers a business question about a candidate. An invariant enforces a rule at a particular point. Every invariant uses the same convention: return normally on success or return a typed reason. The reason supplies its stable code. A request for 1,200 cents after the first redemption is an expected refusal. A handler leaving a negative balance is an invariant violation. [Evans and Fowler, *Specifications*](https://martinfowler.com/apsupp/spec.pdf) · [Original rule timing](pdd/002-user-stories.md#invariants)
+The model constructor is a value in both `Specification(GiftCardModel)` and `Invariant(GiftCardModel, …)`. It identifies the candidate model for typing and inspection. A specification answers a business question about a candidate. An invariant enforces a rule at a particular point. Every invariant uses the same convention: return normally on success or return a typed reason. The reason supplies its stable code. A request for 1,200 cents after the first redemption is an expected refusal. A handler leaving a negative balance is an invariant violation. [Evans and Fowler, *Specifications*](https://martinfowler.com/apsupp/spec.pdf) · [Original rule timing](pdd/002-user-stories.md#invariants)
 
 | Declaration | Point of evaluation |
 | --- | --- |
@@ -143,7 +149,9 @@ On success the caller gets the value and committed facts. Expected failures carr
 ### Compose one context per runtime
 
 ~~~ts
-// @example/gift-card-contracts — published independently
+// @example/gift-card-contracts/index.ts — the producer owns this package
+import { CardRedeemed } from './card-redeemed'
+export { CardRedeemed }
 export const cardRedeemedV1 = defineEventContract('gift-cards.card-redeemed.v1', CardRedeemed)
 
 // gift-cards/context.ts
@@ -151,6 +159,8 @@ import { cardRedeemedV1 } from '@example/gift-card-contracts'
 
 export const giftCardContext = defineContext({
   aggregates: { GiftCard },
+  caller: GiftCardCaller,
+  queries: { balance: GetGiftCardBalanceHandler },
   publishes: [cardRedeemedV1],
 })
 
@@ -174,7 +184,42 @@ export const ledgerContext = defineContext({
 })
 ~~~
 
+The public package contains the decorated event class, its field validators and the versioned descriptor. It can load without the GiftCards service, repository or messaging client. The descriptor pairs a wire name with the validator derived from the event class. For a 400-cent redemption its application envelope contains, for example:
+
+~~~json
+{
+  "type": "gift-cards.card-redeemed.v1",
+  "messageId": "msg-7",
+  "data": { "cardId": "card-1", "redemptionId": "redemption-7", "amountMinor": 400 }
+}
+~~~
+
+Ledger matches the wire name, validates the payload with the descriptor it imported, then invokes the registered mapping. The resulting local input has `ledgerId: 'card-1'`. An incompatible payload change gets a new version so deployments can migrate independently.
+
 For this story Ledger keeps one ledger per gift card and derives its own ID from the public card ID. Its local command can create the ledger on first entry and enforce a unique redemption ID. This is a Ledger policy. A different ledger model can choose a different target without changing GiftCards. The example contracts package distributes the public payload definition and its wire identifier independently of the producer runtime. On the wire, match that identifier and validate the payload, since two processes cannot share constructor identity.
+
+The Ledger side of the slice uses its own domain classes. Assume its create-if-missing handler policy supplies an empty ledger model when loading a new target. The executor still owns the uniqueness guard and the write transaction.
+
+~~~ts
+// ledger/record-redemption.ts
+export class RecordRedemption extends Command {
+  @Target(Identifier) ledgerId!: string
+  @Field(Identifier) redemptionId!: string
+  @Field(PositiveAmount) amountMinor!: number
+}
+
+export class RecordRedemptionHandler extends CommandHandler(RecordRedemption, LedgerModel) {
+  handle(command: RecordRedemption, ledger: LedgerModel, events: EventRecorder) {
+    if (ledger.entries.some(entry => entry.id === command.redemptionId)) return
+    ledger.entries.push({ id: command.redemptionId, amountMinor: command.amountMinor })
+    events.append(RedemptionRecorded, {
+      ledgerId: command.ledgerId, redemptionId: command.redemptionId,
+    })
+  }
+}
+~~~
+
+`Ledger` registers this handler as `commands.recordRedemption`. A second delivery of the same redemption produces a single entry and a single resulting fact. The receiver owns the meaning of its local command even when its target happens to equal the source card ID.
 
 A context may compose artifacts from multiple domains. Its entry points determine membership. Walk constructor references from those entries to find aggregate models, handlers, child relationships, triggers, repositories, and message contracts. Inheritance alone cannot enumerate JavaScript subclasses. An unreferenced artifact needs an explicit catalog entry to appear in tooling. A separate integration event can be introduced when the public payload needs to evolve independently. This example explicitly exports one domain fact. [Domain and integration events](pdd/003-core-concepts.md#domain-events-vs-integration-events)
 
@@ -182,39 +227,41 @@ A context may compose artifacts from multiple domains. Its entry points determin
 
 ~~~ts
 // GiftCards process
-function createGiftCardRuntime(
+function createGiftCards(
   transactions: TransactionRunner,
   repository: GiftCardRepository,
+  reads: GiftCardReadRepository,
   messaging: MessagingAdapter,
 ) {
   return createDominion({ context: giftCardContext, transactions, messaging })
     .provide(GiftCardRepository, repository)
+    .provide(GiftCardReadRepository, reads)
 }
 
 // Nest module provider
 const giftCardProvider = {
-  provide: GIFT_CARD_RUNTIME,
-  inject: [PgTransactions, PostgresGiftCardRepository, GiftCardMessaging],
-  useFactory: createGiftCardRuntime,
+  provide: GIFT_CARDS,
+  inject: [PgTransactions, PostgresGiftCardRepository, PgGiftCardReads, GiftCardMessaging],
+  useFactory: createGiftCards,
 }
 
 @Controller('gift-cards')
 export class GiftCardController {
   constructor(
-    @Inject(GIFT_CARD_RUNTIME)
-    private readonly runtime: ReturnType<typeof createGiftCardRuntime>,
+    @Inject(GIFT_CARDS)
+    private readonly giftCards: ReturnType<typeof createGiftCards>,
   ) {}
 
   @Post(':cardId/redemptions')
   async redeem(
     @Param('cardId') cardId: string,
     @Body() body: RedeemBody,
-    @CurrentActor() actor: Actor,
+    @VerifiedCaller() caller: GiftCardCaller,
   ) {
-    const { GiftCard } = this.runtime.aggregates
+    const { GiftCard } = this.giftCards.aggregates
     const result = await GiftCard.commands.redeem.execute({
       cardId, redemptionId: body.redemptionId, amountMinor: body.amountMinor,
-    }, { context: { actor } })
+    }, { context: caller })
     return toHttpResponse(result)
   }
 }
@@ -222,46 +269,52 @@ export class GiftCardController {
 
 The controller, actor decorator, provider token and HTTP mapping belong to the host. A Fastify route, RPC procedure or CLI uses the same configured command. An application service earns its place when it coordinates work, chooses immediate or deferred execution, or shapes a business use case. Nest constructs and disposes its clients. The Dominion registry maps typed ports to supplied instances within one runtime. Command execution establishes an async scope for the current transaction, caller, and scoped lookups. The domain authorizes the business operation using verified caller information. A queue envelope propagates causality and explicitly permitted identity data. HTTP credentials stay at the host. [Host examples](pdd/005-application-services.md) · [Dependency registry](pdd/007-infrastructure.md) · [Nest custom providers](https://docs.nestjs.com/fundamentals/custom-providers)
 
-The root declares which repository port owns its state. The executor resolves its adapter and passes the active transaction through to its load, insert, or revision-checked save. For a read or an application service, the host enters through the owning runtime before calling any scoped hook:
+The root declares which repository port owns its state. The executor resolves its adapter and passes the active transaction through to its load, insert, or revision-checked save. The read port is a boot-time binding too.
+
+### Read the resulting balance
 
 ~~~ts
-// A host has authenticated the actor and verified their tenant.
-return giftCards.withContext({ actor, tenantId }, () => getGiftCardBalance(cardId))
+// gift-cards/caller.ts — shared by the context definition and its handlers
+export const GiftCardCaller = z.object({
+  actorId: Identifier,
+  tenantId: Identifier,
+})
+export type GiftCardCaller = z.output<typeof GiftCardCaller>
 
-async function getGiftCardBalance(cardId: string) {
-  const { actor, tenantId } = useContext()
-  const cards = useRepository(GiftCardReadRepository)
-  return cards.balanceVisibleTo(cardId, actor, tenantId)
+// gift-cards/balance.ts
+export abstract class GiftCardReadRepository {
+  abstract balanceVisibleTo(cardId: string, caller: GiftCardCaller): Promise<number>
 }
-~~~
 
-`runtime.withContext(seed, work)` selects that runtime’s registry and establishes the verified caller for the duration of the callback, including its awaited work. It opens no write transaction. On return or error the runtime closes that scope and restores the enclosing one. A scoped hook called outside a live scope fails explicitly. A command executed on the same runtime inside the callback inherits the caller, opens its own write transaction and restores the read scope on completion. A second runtime requires its own entry and caller seed. Detailed query declaration syntax remains open. A read can use the same database as the write model.
+export class GetGiftCardBalance extends Query {
+  @Field(Identifier) cardId!: string
+}
 
-### Run reactive delivery from the receiving context
+export class GetGiftCardBalanceHandler extends QueryHandler(GetGiftCardBalance) {
+  async handle(query: GetGiftCardBalance) {
+    const caller = useContext(GiftCardCaller)
+    const cards = useRepository(GiftCardReadRepository)
+    const balanceMinor = await cards.balanceVisibleTo(query.cardId, caller)
+    return { balanceMinor }
+  }
+}
 
-The host chooses the adapter at boot. Here are the proposed AWS settings for the two deployments. Each receives credentials and a database adapter from its own host.
-
-~~~ts
-// GiftCards deployment
-const giftCardMessaging = amazonSnsSqs({
-  sns: giftCardSns,
-  outbox: giftCardOutbox,
-})
-
-// Ledger deployment
-const ledgerMessaging = amazonSnsSqs({
-  sqs: ledgerSqs,
-  sns: ledgerSns,
-  inbox: ledgerInbox,
-  outbox: ledgerOutbox,
-  endpoints: [{ handler: OnCardRedeemed, queue: 'ledger-record-redemption' }],
+// Inside the host, after authentication and tenant verification
+const balance = await giftCards.queries.balance.execute({ cardId: 'card-1' }, {
+  context: { actorId: 'clerk-1', tenantId: 'store-1' },
 })
 ~~~
 
-The endpoint override pins a physical queue identity. The event and target command still come from the handler declaration. Both hosts can read the same versioned public contract from a separately published contract module. Keeping the identifier and payload schema together in that module lets the producer reference the same descriptor in its publication declaration.
+`Query` and `QueryHandler` come from the GiftCards domain. The configured query's `execute` method establishes the execution scope in the GiftCards process and awaits the handler. It selects the owning registry and validates the host-supplied caller against the context's caller schema. Parsing checks shape; the host authenticates the identity. `useContext(GiftCardCaller)` requires that same registered schema and returns its inferred output type. Both hooks synchronously look up values already present in the active scope. The repository method performs asynchronous I/O.
+
+The scope stays live across awaited work and closes on completion or error. A hook outside that scope fails. A nested command on the same context can inherit the verified caller and opens its own write transaction. A different context requires an explicit entry and caller. The balance query opens no write transaction. The earlier draft exposed scope setup as a public `withContext` callback; the configured operation now handles it. Application services call these configured operations or receive their dependencies explicitly.
+
+### Run the reaction through the messaging port
+
+GiftCards declares the events it publishes. Ledger registers each receiving handler once. Starting Ledger's configured messaging port attaches those subscriptions. A committed redemption causes the listener to run automatically. A controller only awaits the business outcome of the debit.
 
 ~~~ts
-// Ledger process, with its own configuration and clients
+// Ledger process
 const ledger = createDominion({
   context: ledgerContext,
   transactions: ledgerTransactions,
@@ -271,26 +324,9 @@ const ledger = createDominion({
 await ledger.messaging.start()
 ~~~
 
-Registration of `OnCardRedeemed` gives Ledger its subscription. The transport adapter derives a receive endpoint from local registrations, with deployment overrides for a durable subscription name, concurrency, retries, and error destination. A class rename must preserve an existing subscription's configured identity. Each distinct subscriber gets its own delivery. Replicas of that subscriber share a queue. A consumer can also have a dedicated endpoint where isolation or throughput requires it. The origin keeps no list of receivers. This follows MassTransit's consumer registration and endpoint conventions and the PDD's publisher/subscriber ports. [MassTransit consumers](https://masstransit.massient.com/configuration/consumers) · [Original transport adapters](pdd/007-infrastructure.md#transport-adapters)
+A publication fans out to independent subscribers. Replicas of one subscriber share its work. For this reaction the incoming fact maps directly to a Ledger command that executes locally. The port acknowledges success after the local outcome commits. A durable implementation must survive redelivery without a second ledger entry. Stable message identity and causation connect the two writes. Choosing deferred command delivery instead gives the sender an acceptance receipt for one logical destination. The host owns startup and shutdown.
 
-The event already crossed a process boundary. By default, mapping a delivery to `RecordRedemption` executes that command locally in Ledger. An application service can instead send a command for deferred execution when it needs an independent queue or schedule. Send has one logical destination and returns an acceptance receipt. Execute returns the business outcome. An HTTP host that promises deferred work responds with acceptance only after durable handoff. Pub/sub delivery concerns stay outside the portable definition layer.
-
-| Deployment | What starts and what it guarantees |
-| --- | --- |
-| Local | Two context runtimes share one in-memory transport. Start Ledger’s listener before redeeming. Await a transport drain in tests. Work in memory lasts for the process lifetime. |
-| Durable workers | GiftCards writes an outbox entry in its database transaction. Its host starts a relay or deploys one separately. On AWS the relay publishes to SNS. The Ledger deployment owns its SQS queue and subscription, workers, and error queue. RabbitMQ or another adapter can implement the same delivery contract. |
-| Cloud trigger | The cloud owns polling. A Ledger function passes its batch to the receive adapter and awaits per-record outcomes. For Lambda/SQS enable partial batch responses to retry only failed records. A trigger does not implicitly run an outbound relay. |
-
-Provision durable subscriptions before the first event that must reach them. Adding a new consumer receives future events. Backfilling earlier history requires a separate replay source and policy. The host owns start, shutdown and draining in each topology. [SNS/SQS receive endpoints](https://masstransit.massient.com/configuration/transports/amazon-sqs) · [Lambda batch failures](https://docs.aws.amazon.com/lambda/latest/dg/services-sqs-errorhandling.html)
-
-### Keep delivery correct across crashes
-
-1. GiftCards saves the aggregate revision and the outbox row in the **same transaction**. A committed outbox entry includes a stable message ID. The relay may publish it more than once.
-2. Ledger validates the versioned payload, maps it to the local command, and executes it with delivery metadata. The executor atomically commits the inbox receipt, the Ledger write and any new outbox entries. The receipt key includes both subscription identity and message ID. This must participate in the command's own unit of work. An outer transaction invoking an independently committing nested command would break atomicity.
-3. Acknowledge after commit. After a crash between commit and acknowledgement, the receipt suppresses repeated processing. A separate message with the same business redemption ID also cannot create a second ledger entry. A business refusal gets a durable terminal outcome. A malformed contract goes to quarantine. A transient outage retries with a limit and an inspectable error destination.
-4. No cross-context ordering guarantee is assumed. This story uses independent redemption IDs. A workflow requiring ordering must define the ordering key, sequence handling, and replay behavior for its chosen transport. Irreversible third-party effects require their own idempotency strategy.
-
-[MassTransit transactional outbox](https://masstransit.massient.com/concepts/outbox) · [SQS delivery semantics](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/standard-queues-at-least-once-delivery.html)
+The client-facing convention follows MassTransit: register the consumer once and derive its subscription from the message it consumes. Transport provisioning, broker settings and crash recovery belong to the companion transport proposal. [MassTransit consumers](https://masstransit.massient.com/configuration/consumers) · [Original transport ports](pdd/007-infrastructure.md#transport-adapters)
 
 ### Inspect definitions and follow a real execution
 
@@ -305,17 +341,9 @@ Carry message identity, root identity, correlation and causation IDs across the 
 | Definitions and one write | Issue a card with 1,500 cents, reject a duplicate issue, redeem 400, then refuse 1,200. Exercise child routing, an event-time rule, invalid input and an optimistic concurrency race. Each failure leaves state and pending events consistent. |
 | Read scope | Interleave balance queries on two runtimes that bind the same read port to different repositories. Use different verified callers. Each query must see its own caller, tenant and repository across an await. Assert zero write transactions and no scope leakage after success or failure. |
 | Two local contexts | Start two isolated registries and a shared in-memory transport. Redeem via the host and drain delivery. The card contains one redemption and Ledger records one entry. Add another listener without changing either existing service. |
-| Durable adapter | Stop GiftCards after commit and before publication. Restart its relay. Stop Ledger after commit and before acknowledgement. Restart its worker. Assert one debit and one ledger entry. Deliver two distinct redemptions before their ledger exists. After an insert race, reload and apply the losing delivery or roll back its inbox receipt for retry. Assert both redemption IDs appear exactly once. |
-| Deployment and inspection | Run the API and Ledger worker separately with only their own repositories. Exercise a version mismatch, exhausted retries, and a subscription rename with a pinned endpoint ID. Verify an operator can connect both writes through the message lineage. |
-
-Exercise three additional recovery windows with Ledger configured to publish `RedemptionRecorded`:
-
-- Deliver the same message concurrently to two workers before the ledger exists. Assert one committed receipt, one ledger entry and one outgoing fact.
-- Crash the relay after broker acceptance and before it marks the outbox row sent. On restart it must reuse the message ID. Assert one ledger entry and one outgoing fact across both deliveries.
-- Fail the consumer after staging its receipt and before committing its write. The attempt must roll back the receipt, write and outgoing fact together. Redelivery must commit all three.
 
 For hydration, load a persisted redemption child whose constructor requires arguments. Verify its class identity and field values after hydration and a second save/load cycle.
 
 **Relationship to PR #1.** Its portable definitions and Node executor already demonstrate Standard Schema validation, one write with an expected revision, buffered events, rollback, and async hooks for providers, transactions, and logging. Its memory store and tests are useful acceptance fixtures. The proposed class fields, context-owned client, creation insert, scoped repository API, timed specifications, stable public contracts, receiver-owned reactions, and durable delivery are additional design work. PR #1 returns flat errors and has a generic store. This proposal calls for categorized outcomes and a domain repository port over a transaction-aware adapter. Keep a single persistence path so a command cannot save through both abstractions. [PR #1 implementation at the reviewed revision](https://github.com/rmolinamir/dominion/tree/f01287cd4c8dcd545be1291041a291035659596c/packages)
 
-**Decisions for review.** Approve the independent context as the runtime boundary, the decorated class as the field declaration, and receiver-owned mapping to a local command as the first reactive slice. Before implementation, prototype the decorator/hydration contract and the atomic inbox-to-command transaction. Both affect observable client behavior. Broker provisioning helpers, replay tooling, advanced query syntax, and graph rendering can follow evidence from the first two services.
+**Decisions for review.** Approve the independent context as the runtime boundary, the decorated class as the field declaration, and receiver-owned mapping to a local command as the first reactive slice. Prototype decorated model hydration and the local two-context flow first. Review the transport implementation and its crash guarantees in the separate adapter proposal.
