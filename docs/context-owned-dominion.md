@@ -143,17 +143,22 @@ On success the caller gets the value and committed facts. Expected failures carr
 ### Compose one context per runtime
 
 ~~~ts
+// @example/gift-card-contracts — published independently
+export const cardRedeemedV1 = defineEventContract('gift-cards.card-redeemed.v1', CardRedeemed)
+
 // gift-cards/context.ts
+import { cardRedeemedV1 } from '@example/gift-card-contracts'
+
 export const giftCardContext = defineContext({
   aggregates: { GiftCard },
-  publishes: [{ event: CardRedeemed, contract: 'gift-cards.card-redeemed.v1' }],
+  publishes: [cardRedeemedV1],
 })
 
 // ledger/on-card-redeemed.ts
-import { CardRedeemed } from '@example/gift-card-contracts'
+import { cardRedeemedV1, type CardRedeemed } from '@example/gift-card-contracts'
 import { EventHandler } from './domain'
 
-export class OnCardRedeemed extends EventHandler(CardRedeemed, RecordRedemption) {
+export class OnCardRedeemed extends EventHandler(cardRedeemedV1, RecordRedemption) {
   map(event: CardRedeemed) {
     return {
       ledgerId: event.cardId,
@@ -217,7 +222,20 @@ export class GiftCardController {
 
 The controller, actor decorator, provider token and HTTP mapping belong to the host. A Fastify route, RPC procedure or CLI uses the same configured command. An application service earns its place when it coordinates work, chooses immediate or deferred execution, or shapes a business use case. Nest constructs and disposes its clients. The Dominion registry maps typed ports to supplied instances within one runtime. Command execution establishes an async scope for the current transaction, caller, and scoped lookups. The domain authorizes the business operation using verified caller information. A queue envelope propagates causality and explicitly permitted identity data. HTTP credentials stay at the host. [Host examples](pdd/005-application-services.md) · [Dependency registry](pdd/007-infrastructure.md) · [Nest custom providers](https://docs.nestjs.com/fundamentals/custom-providers)
 
-The root declares which repository port owns its state. The executor resolves its adapter and passes the active transaction through to its load, insert, or revision-checked save. An application service or read handler can resolve a read port through the proposed `useRepository`. Reads can use the existing database. Queries, projections and alternate read stores can evolve independently of command handling. The first query acceptance case is reading 1,100 cents through a named balance query without a write transaction. Its detailed authoring API remains open.
+The root declares which repository port owns its state. The executor resolves its adapter and passes the active transaction through to its load, insert, or revision-checked save. For a read or an application service, the host enters through the owning runtime before calling any scoped hook:
+
+~~~ts
+// A host has authenticated the actor and verified their tenant.
+return giftCards.withContext({ actor, tenantId }, () => getGiftCardBalance(cardId))
+
+async function getGiftCardBalance(cardId: string) {
+  const { actor, tenantId } = useContext()
+  const cards = useRepository(GiftCardReadRepository)
+  return cards.balanceVisibleTo(cardId, actor, tenantId)
+}
+~~~
+
+`runtime.withContext(seed, work)` selects that runtime’s registry and establishes the verified caller for the duration of the callback, including its awaited work. It opens no write transaction. On return or error the runtime closes that scope and restores the enclosing one. A scoped hook called outside a live scope fails explicitly. A command executed on the same runtime inside the callback inherits the caller, opens its own write transaction and restores the read scope on completion. A second runtime requires its own entry and caller seed. Detailed query declaration syntax remains open. A read can use the same database as the write model.
 
 ### Run reactive delivery from the receiving context
 
@@ -285,9 +303,18 @@ Carry message identity, root identity, correlation and causation IDs across the 
 | Reviewable increment | Evidence that it works |
 | --- | --- |
 | Definitions and one write | Issue a card with 1,500 cents, reject a duplicate issue, redeem 400, then refuse 1,200. Exercise child routing, an event-time rule, invalid input and an optimistic concurrency race. Each failure leaves state and pending events consistent. |
+| Read scope | Interleave balance queries on two runtimes that bind the same read port to different repositories. Use different verified callers. Each query must see its own caller, tenant and repository across an await. Assert zero write transactions and no scope leakage after success or failure. |
 | Two local contexts | Start two isolated registries and a shared in-memory transport. Redeem via the host and drain delivery. The card contains one redemption and Ledger records one entry. Add another listener without changing either existing service. |
-| Durable adapter | Stop GiftCards after commit and before publication. Restart its relay. Stop Ledger after commit and before acknowledgement. Restart its worker. Assert one debit and one ledger entry. Deliver two distinct events concurrently and check for lost updates. |
+| Durable adapter | Stop GiftCards after commit and before publication. Restart its relay. Stop Ledger after commit and before acknowledgement. Restart its worker. Assert one debit and one ledger entry. Deliver two distinct redemptions before their ledger exists. After an insert race, reload and apply the losing delivery or roll back its inbox receipt for retry. Assert both redemption IDs appear exactly once. |
 | Deployment and inspection | Run the API and Ledger worker separately with only their own repositories. Exercise a version mismatch, exhausted retries, and a subscription rename with a pinned endpoint ID. Verify an operator can connect both writes through the message lineage. |
+
+Exercise three additional recovery windows with Ledger configured to publish `RedemptionRecorded`:
+
+- Deliver the same message concurrently to two workers before the ledger exists. Assert one committed receipt, one ledger entry and one outgoing fact.
+- Crash the relay after broker acceptance and before it marks the outbox row sent. On restart it must reuse the message ID. Assert one ledger entry and one outgoing fact across both deliveries.
+- Fail the consumer after staging its receipt and before committing its write. The attempt must roll back the receipt, write and outgoing fact together. Redelivery must commit all three.
+
+For hydration, load a persisted redemption child whose constructor requires arguments. Verify its class identity and field values after hydration and a second save/load cycle.
 
 **Relationship to PR #1.** Its portable definitions and Node executor already demonstrate Standard Schema validation, one write with an expected revision, buffered events, rollback, and async hooks for providers, transactions, and logging. Its memory store and tests are useful acceptance fixtures. The proposed class fields, context-owned client, creation insert, scoped repository API, timed specifications, stable public contracts, receiver-owned reactions, and durable delivery are additional design work. PR #1 returns flat errors and has a generic store. This proposal calls for categorized outcomes and a domain repository port over a transaction-aware adapter. Keep a single persistence path so a command cannot save through both abstractions. [PR #1 implementation at the reviewed revision](https://github.com/rmolinamir/dominion/tree/f01287cd4c8dcd545be1291041a291035659596c/packages)
 
