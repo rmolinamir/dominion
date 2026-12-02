@@ -326,7 +326,32 @@ await ledger.messaging.start()
 
 A publication fans out to independent subscribers. Replicas of one subscriber share its work. For this reaction the incoming fact maps directly to a Ledger command that executes locally. The port acknowledges success after the local outcome commits. A durable implementation must survive redelivery without a second ledger entry. Stable message identity and causation connect the two writes. Choosing deferred command delivery instead gives the sender an acceptance receipt for one logical destination. The host owns startup and shutdown.
 
-The client-facing convention follows MassTransit: register the consumer once and derive its subscription from the message it consumes. Transport provisioning, broker settings and crash recovery belong to the companion transport proposal. [MassTransit consumers](https://masstransit.massient.com/configuration/consumers) · [Original transport ports](pdd/007-infrastructure.md#transport-adapters)
+The client-facing convention follows MassTransit: register the consumer once and derive its subscription from the message it consumes. Transport provisioning, broker settings and crash recovery belong to [the companion transport proposal](https://github.com/rmolinamir/dominion/pull/3). [MassTransit consumers](https://masstransit.massient.com/configuration/consumers) · [Original transport ports](pdd/007-infrastructure.md#transport-adapters)
+
+### Follow one redemption through both contexts
+
+In this acceptance example the GiftCards repository already contains `card-1` with 1,500 cents. The two configured contexts share an in-memory transport. The test keeps a reference to Ledger's repository to inspect the committed outcome.
+
+~~~ts
+await ledger.messaging.start()
+const caller = { actorId: 'clerk-1', tenantId: 'store-1' }
+const options = { context: caller }
+const { GiftCard } = giftCards.aggregates
+
+const redeemed = await GiftCard.commands.redeem.execute({
+  cardId: 'card-1', redemptionId: 'redemption-7', amountMinor: 400,
+}, options)
+assert.equal(redeemed.ok, true)
+
+const balance = await giftCards.queries.balance.execute({ cardId: 'card-1' }, options)
+assert.deepEqual(balance, { balanceMinor: 1100 })
+
+await transport.drain()
+const storedLedger = await ledgerRepository.load('card-1')
+assert.deepEqual(storedLedger?.state.entries, [{ id: 'redemption-7', amountMinor: 400 }])
+~~~
+
+Here the balance query returns the read handler's value. Draining the local transport waits for Ledger's asynchronous reaction and its commit. GiftCards' HTTP handler can return as soon as the debit commits. If Ledger's listener is down in a durable deployment, the debit still succeeds and Ledger can catch up after restart.
 
 ### Inspect definitions and follow a real execution
 
