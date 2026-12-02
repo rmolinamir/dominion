@@ -38,3 +38,7 @@ flowchart TD
 - [`docs/pdd/008-observability.md`](008-observability.md)
 - [`docs/pdd/009-ai-integrations.md`](009-ai-integrations.md)
 - [`docs/pdd/010-open-questions.md`](010-open-questions.md)
+
+## Proposal for review
+
+[Independent contexts and reactive delivery](../context-owned-dominion.md) follows the GiftCard and Ledger stories from domain definitions through deployment.
